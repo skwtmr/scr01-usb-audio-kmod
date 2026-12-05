@@ -1,0 +1,173 @@
+name: Build SCR01 USB Audio Kernel Modules
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      kernel_source_url:
+        description: "Optional custom kernel tarball URL (e.g. Samsung OSRC SM-H412J Kernel.tar.gz). Leave empty for upstream 4.14.186."
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison curl flex gcc-aarch64-linux-gnu libelf-dev libssl-dev make python3 xz-utils zstd cpio
+
+      - name: Download Android Clang r383902 (11.0.1)
+        run: |
+          mkdir -p "$HOME/clang-r383902"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902.tar.gz" -o /tmp/clang.tar.gz
+          tar -C "$HOME/clang-r383902" -xzf /tmp/clang.tar.gz
+          "$HOME/clang-r383902/bin/clang" --version
+
+      - name: Fetch and prepare kernel source
+        run: |
+          mkdir -p /tmp/kbuild/src
+          CUSTOM_URL="${{ github.event.inputs.kernel_source_url }}"
+          if [ -n "$CUSTOM_URL" ]; then
+            echo "Downloading custom kernel source from $CUSTOM_URL"
+            curl -fsSL "$CUSTOM_URL" -o /tmp/ksrc.tar.gz
+            tar -C /tmp/kbuild/src --strip-components=1 -xf /tmp/ksrc.tar.gz
+          else
+            echo "Downloading upstream linux-4.14.186.tar.xz"
+            curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.14.186.tar.xz" -o /tmp/linux-4.14.186.tar.xz
+            echo "445b426181005b157a0cd33d663ed61a73c32c669772e066bb30291c6775a260  /tmp/linux-4.14.186.tar.xz" | sha256sum -c -
+            tar -C /tmp/kbuild/src --strip-components=1 -xf /tmp/linux-4.14.186.tar.xz
+          fi
+
+      - name: Configure kernel for SCR01 + USB Audio modules
+        run: |
+          cd /tmp/kbuild/src
+          cp "$GITHUB_WORKSPACE/device.config" .config
+          printf "%s\n" "-24165939" > localversion-scr01
+          ./scripts/config --module CONFIG_SND_HWDEP
+          ./scripts/config --module CONFIG_SND_USB_AUDIO
+          export PATH="$HOME/clang-r383902/bin:$PATH"
+          MAKE_ARGS="ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc"
+          make $MAKE_ARGS olddefconfig
+          grep -E "CONFIG_SND_HWDEP|CONFIG_SND_USB_AUDIO|CONFIG_MODVERSIONS|CONFIG_LOCALVERSION" .config
+
+      - name: Align struct module layout with SCR01 (0x158 init, 0x2e8 exit, 768 bytes)
+        run: |
+          cd /tmp/kbuild/src
+          export PATH="$HOME/clang-r383902/bin:$PATH"
+          MAKE_ARGS="ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc"
+          make $MAKE_ARGS modules_prepare
+          python3 - <<'PY'
+          import subprocess, re
+          from pathlib import Path
+
+          def probe():
+              code = """
+          #include <linux/module.h>
+          #include <stddef.h>
+          int sz = sizeof(struct module);
+          int off_init = offsetof(struct module, init);
+          int off_exit = offsetof(struct module, exit);
+          """
+              p = Path("/tmp/probe_mod.c")
+              p.write_text(code)
+              subprocess.run([
+                  "clang", "--target=aarch64-linux-gnu", "-D__KERNEL__", "-O2", "-S",
+                  "-Iinclude", "-Iarch/arm64/include", "-Iarch/arm64/include/generated",
+                  "-Iinclude/generated/uapi", "-Iarch/arm64/include/uapi", "-Iinclude/uapi",
+                  "-include", "include/linux/kconfig.h", str(p), "-o", "/tmp/probe_mod.s"
+              ], check=True)
+              s = Path("/tmp/probe_mod.s").read_text()
+              vals = {}
+              for k in ("sz", "off_init", "off_exit"):
+                  m = re.search(rf"{k}:\s*\n\s*\.word\s+(\d+)", s)
+                  vals[k] = int(m.group(1)) if m else -1
+              return vals
+
+          v = probe()
+          print("Initial struct module layout:", v)
+          if v["off_init"] == 0x150 and v["sz"] == 760:
+              mh = Path("include/linux/module.h")
+              txt = mh.read_text()
+              target = "int (*init)(void);"
+              assert txt.count(target) == 1
+              txt = txt.replace(target, "unsigned long __scr01_pad;\n\t" + target, 1)
+              mh.write_text(txt)
+              v2 = probe()
+              print("Patched struct module layout:", v2)
+              assert v2["sz"] == 768 and v2["off_init"] == 0x158 and v2["off_exit"] == 0x2e8, f"Unexpected layout: {v2}"
+          elif v["sz"] == 768 and v["off_init"] == 0x158 and v["off_exit"] == 0x2e8:
+              print("struct module layout already matches SCR01!")
+          else:
+              raise SystemExit(f"Unsupported struct module layout: {v}")
+          PY
+          make $MAKE_ARGS modules_prepare
+
+      - name: Build USB Audio modules (snd-hwdep, snd-usbmidi-lib, snd-usb-audio)
+        run: |
+          cd /tmp/kbuild/src
+          export PATH="$HOME/clang-r383902/bin:$PATH"
+          MAKE_ARGS="ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc"
+          cp "$GITHUB_WORKSPACE/Module.symvers" /tmp/kbuild/device.Module.symvers
+          make $MAKE_ARGS KCFLAGS="-Wno-error" -j"$(nproc)" KBUILD_EXTRA_SYMBOLS="/tmp/kbuild/device.Module.symvers" M=sound/core modules
+          cat /tmp/kbuild/device.Module.symvers sound/core/Module.symvers > /tmp/kbuild/combined.Module.symvers
+          make $MAKE_ARGS KCFLAGS="-Wno-error" -j"$(nproc)" KBUILD_EXTRA_SYMBOLS="/tmp/kbuild/combined.Module.symvers" M=sound/usb modules
+          mkdir -p /tmp/kbuild/out
+          cp sound/core/snd-hwdep.ko sound/usb/snd-usbmidi-lib.ko sound/usb/snd-usb-audio.ko /tmp/kbuild/out/
+          ls -lh /tmp/kbuild/out/
+
+      - name: Verify module metadata and __versions against SCR01 Module.symvers
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/patch_module.py" \
+            "$GITHUB_WORKSPACE/Module.symvers" \
+            /tmp/kbuild/src/sound/core/Module.symvers \
+            /tmp/kbuild/out/snd-hwdep.ko \
+            /tmp/kbuild/out/snd-usbmidi-lib.ko \
+            /tmp/kbuild/out/snd-usb-audio.ko
+
+      - name: Check upstream vs SCR01 struct ABI via genksyms CRCs
+        id: abi
+        continue-on-error: true
+        run: |
+          cd /tmp/kbuild/src
+          export PATH="$HOME/clang-r383902/bin:$PATH"
+          MAKE_ARGS="ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc"
+          make $MAKE_ARGS KCFLAGS="-Wno-error" -j"$(nproc)" sound/core/ drivers/usb/core/ drivers/media/media-device.o drivers/media/media-entity.o drivers/base/core.o || true
+          python3 - <<'PY'
+          import subprocess, re
+          from pathlib import Path
+          obj_files = [str(p) for p in Path("sound/core").glob("*.o")] + \
+                      [str(p) for p in Path("drivers/usb/core").glob("*.o")] + \
+                      [str(p) for p in Path("drivers/media").glob("*.o")] + \
+                      [str(p) for p in Path("drivers/base").glob("*.o")]
+          res = subprocess.run(["aarch64-linux-gnu-nm"] + obj_files, capture_output=True, text=True)
+          lines = []
+          for line in res.stdout.splitlines():
+              m = re.match(r"^\s*([0-9a-fA-F]+)\s+A\s+__crc_(\S+)$", line)
+              if m:
+                  crc = int(m.group(1), 16) & 0xffffffff
+                  lines.append(f"0x{crc:08x}\t{m.group(2)}\tvmlinux\tEXPORT_SYMBOL\n")
+          Path("/tmp/kbuild/compiled.Module.symvers").write_text("".join(lines))
+          print("Extracted compiled genksyms CRCs:", len(lines))
+          PY
+          python3 "$GITHUB_WORKSPACE/scripts/verify_abi.py" \
+            "$GITHUB_WORKSPACE/Module.symvers" \
+            /tmp/kbuild/compiled.Module.symvers \
+            /tmp/kbuild/out/snd-hwdep.ko \
+            /tmp/kbuild/out/snd-usbmidi-lib.ko \
+            /tmp/kbuild/out/snd-usb-audio.ko | tee /tmp/kbuild/out/abi_report.txt
+
+      - name: Upload compiled modules and ABI report
+        uses: actions/upload-artifact@v4
+        with:
+          name: scr01-usb-audio-modules
+          path: |
+            /tmp/kbuild/out/snd-hwdep.ko
+            /tmp/kbuild/out/snd-usbmidi-lib.ko
+            /tmp/kbuild/out/snd-usb-audio.ko
+            /tmp/kbuild/out/abi_report.txt
