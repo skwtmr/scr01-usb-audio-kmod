@@ -114,7 +114,7 @@ jobs:
 
           v = read_probe()
           print("Initial struct module layout:", {k: hex(x) for k, x in v.items()})
-          if v["off_init"] == 0x150 and v["sz"] == 760:
+          if v["off_init"] == 0x150 and v["sz"] == 768 and v["off_exit"] == 0x2e8:
               mh = Path("include/linux/module.h")
               txt = mh.read_text()
               target = "int (*init)(void);"
