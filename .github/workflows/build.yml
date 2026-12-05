@@ -22,10 +22,18 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq bc bison curl flex gcc-aarch64-linux-gnu libelf-dev libssl-dev make python3 xz-utils zstd cpio
 
+      - name: Cache Android Clang r383902
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: ~/clang-r383902
+          key: clang-r383902-v1
+
       - name: Download Android Clang r383902 (11.0.1)
+        if: steps.cache-clang.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$HOME/clang-r383902"
-          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902.tar.gz" -o /tmp/clang.tar.gz
+          curl -fsSL --retry 5 --retry-delay 5 "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902.tar.gz" -o /tmp/clang.tar.gz
           tar -C "$HOME/clang-r383902" -xzf /tmp/clang.tar.gz
           "$HOME/clang-r383902/bin/clang" --version
 
