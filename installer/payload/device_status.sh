@@ -1,0 +1,30 @@
+#!/system/bin/sh
+echo "=== SCR01 Audio Status ==="
+echo "Device : $(getprop ro.product.model) / $(getprop ro.product.device)"
+echo "Build  : $(getprop ro.build.display.id)"
+echo "Kernel : $(uname -r)"
+echo "Uptime : $(uptime)"
+echo ""
+echo "--- Module Files ---"
+ls -la /data/adb/modules/scr01_audio_policy 2>&1 || echo "Not installed"
+echo ""
+echo "--- Loaded Kernel Modules ---"
+lsmod | grep -E "snd_usb_audio|snd_usbmidi_lib|snd_hwdep" || echo "(none loaded)"
+echo ""
+echo "--- Init Namespace Vendor Mounts ---"
+grep vendor /proc/1/mountinfo | head -n 15
+echo ""
+echo "--- USB HAL MD5 (default vs mt6853) ---"
+md5sum /vendor/lib/hw/audio.usb.default.so /vendor/lib/hw/audio.usb.mt6853.so /vendor/lib64/hw/audio.usb.default.so /vendor/lib64/hw/audio.usb.mt6853.so 2>&1
+echo ""
+echo "--- AudioPolicy ---"
+dumpsys media.audio_policy | grep -E "Config source|r_submix|usb_device" | head -n 15
+echo ""
+echo "--- Audio & UI Processes ---"
+ps -A | grep -E "com\.android\.systemui|audioserver|android\.hardware\.audio\.service"
+echo ""
+echo "--- USB Sound Card (/proc/asound) ---"
+cat /proc/asound/cards 2>/dev/null || echo "(no ALSA card)"
+echo ""
+echo "--- Module service.log (last 15 lines) ---"
+tail -n 15 /data/adb/modules/scr01_audio_policy/service.log 2>&1 || true

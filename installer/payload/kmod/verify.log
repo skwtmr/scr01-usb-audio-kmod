@@ -1,0 +1,18 @@
+=== snd-hwdep.ko ===
+  vermagic: 4.14.186-24165939 SMP preempt mod_unload modversions aarch64
+  struct module size: 768 (expected 768)
+  init_module offset: 0x158 (expected 0x158)
+  cleanup_module offset: 0x2e8 (expected 0x2e8)
+  __versions symbols: 47, missing: 0, mismatched: 0
+=== snd-usbmidi-lib.ko ===
+  vermagic: 4.14.186-24165939 SMP preempt mod_unload modversions aarch64
+  struct module size: 768 (expected 768)
+  init_module offset: -0x1 (expected 0x158)
+  [FAIL] init_module offset mismatch!
+  __versions symbols: 67, missing: 0, mismatched: 0
+=== snd-usb-audio.ko ===
+  vermagic: 4.14.186-24165939 SMP preempt mod_unload modversions aarch64
+  struct module size: 768 (expected 768)
+  init_module offset: 0x158 (expected 0x158)
+  cleanup_module offset: 0x2e8 (expected 0x2e8)
+  __versions symbols: 133, missing: 0, mismatched: 0

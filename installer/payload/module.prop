@@ -1,0 +1,6 @@
+id=scr01_audio_policy
+name=SCR-01 Audio Policy (r_submix + USB DAC)
+version=1.1.0
+versionCode=110
+author=SCR01
+description=Enables r_submix internal audio capture and system-wide USB-C DAC audio on Samsung SCR01.
