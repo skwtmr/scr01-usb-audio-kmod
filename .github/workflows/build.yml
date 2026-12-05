@@ -4,23 +4,24 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
-    inputs:
-      kernel_source_url:
-        description: "Samsung OSRC SM-H412J Kernel.tar.gz or Opensource .zip URL (leave empty for upstream 4.14.186)"
-        required: false
-        default: ""
 
 jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
-      - name: Checkout repository
+      - name: Checkout main repository
         uses: actions/checkout@v4
+
+      - name: Checkout Samsung SM-H412J kernel source (samsung-src)
+        uses: actions/checkout@v4
+        with:
+          ref: samsung-src
+          path: samsung-src
 
       - name: Install build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bc bison curl flex gcc-aarch64-linux-gnu libelf-dev libssl-dev make python3 unzip xz-utils zstd cpio
+          sudo apt-get install -y -qq bc bison curl flex gcc-aarch64-linux-gnu libelf-dev libssl-dev make python3 xz-utils zstd cpio
 
       - name: Cache Android Clang r383902
         id: cache-clang
@@ -37,49 +38,29 @@ jobs:
           tar -C "$HOME/clang-r383902" -xzf /tmp/clang.tar.gz
           "$HOME/clang-r383902/bin/clang" --version
 
-      - name: Fetch and prepare kernel source
+      - name: Extract Samsung SM-H412J kernel source
         run: |
-          mkdir -p /tmp/kbuild/raw /tmp/kbuild/out
-          CUSTOM_URL="${{ github.event.inputs.kernel_source_url }}"
-          if [ -n "$CUSTOM_URL" ]; then
-            echo "Downloading custom kernel source from $CUSTOM_URL"
-            curl -fSL --retry 3 "$CUSTOM_URL" -o /tmp/ksrc_dl
-            if file /tmp/ksrc_dl | grep -qi zip; then
-              unzip -q /tmp/ksrc_dl -d /tmp/kbuild/zip_ext
-              KTAR=$(find /tmp/kbuild/zip_ext -iname "*kernel*.tar*" | head -n 1)
-              if [ -n "$KTAR" ]; then
-                tar -C /tmp/kbuild/raw -xf "$KTAR"
-              else
-                mv /tmp/kbuild/zip_ext/* /tmp/kbuild/raw/
-              fi
-            else
-              tar -C /tmp/kbuild/raw -xf /tmp/ksrc_dl
-            fi
-            KROOT=$(find /tmp/kbuild/raw -maxdepth 4 -path "*/sound/usb/Kconfig" -printf "%h\n" | head -n 1 | xargs -r dirname | xargs -r dirname)
-            [ -n "$KROOT" ] && [ -f "$KROOT/Makefile" ]
-            echo "Detected Samsung kernel root: $KROOT"
-            mv "$KROOT" /tmp/kbuild/src
-          else
-            echo "Downloading upstream linux-4.14.186.tar.xz"
-            curl -fsSL --retry 3 "https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.14.186.tar.xz" -o /tmp/linux-4.14.186.tar.xz
-            echo "445b426181005b157a0cd33d663ed61a73c32c669772e066bb30291c6775a260  /tmp/linux-4.14.186.tar.xz" | sha256sum -c -
-            mkdir -p /tmp/kbuild/src
-            tar -C /tmp/kbuild/src --strip-components=1 -xf /tmp/linux-4.14.186.tar.xz
-          fi
+          mkdir -p /tmp/kbuild/src /tmp/kbuild/out
+          cat samsung-src/samsung-usb-ksrc.tar.xz.part* > /tmp/samsung-usb-ksrc.tar.xz
+          (cd /tmp && sha256sum -c "$GITHUB_WORKSPACE/samsung-src/samsung-usb-ksrc.tar.xz.sha256")
+          tar -C /tmp/kbuild/src -xf /tmp/samsung-usb-ksrc.tar.xz
+          ls -la /tmp/kbuild/src/Makefile /tmp/kbuild/src/sound/usb/Kconfig
 
-      - name: Configure kernel and align struct module layout
+      - name: Configure kernel and verify struct module layout
         run: |
           set -euo pipefail
           cd /tmp/kbuild/src
           export PATH="$HOME/clang-r383902/bin:$PATH"
-          cp "$GITHUB_WORKSPACE/device.config" .config
-          printf "%s\n" "-24165939" > localversion-scr01
-          ./scripts/config --module CONFIG_SND_HWDEP
-          ./scripts/config --module CONFIG_SND_USB_AUDIO
+          export ANDROID_MAJOR_VERSION=r
+          export CONFIG_SECTION_MISMATCH_WARN_ONLY=y
 
           {
-            echo "=== Trying Android Clang r383902 ==="
-            MAKE_CLANG="ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc HOSTCFLAGS=-fcommon KCFLAGS=-Wno-error"
+            cp "$GITHUB_WORKSPACE/device.config" .config
+            printf "%s\n" "-24165939" > localversion-scr01
+            ./scripts/config --module CONFIG_SND_HWDEP
+            ./scripts/config --module CONFIG_SND_USB_AUDIO
+
+            MAKE_CLANG="ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc HOSTCFLAGS=-fcommon KCFLAGS=-w"
             if make $MAKE_CLANG olddefconfig && make $MAKE_CLANG modules_prepare; then
               echo "TOOLCHAIN_SELECTED=clang"
               echo "$MAKE_CLANG" > /tmp/kbuild/make_args.txt
@@ -90,7 +71,7 @@ jobs:
               printf "%s\n" "-24165939" > localversion-scr01
               ./scripts/config --module CONFIG_SND_HWDEP
               ./scripts/config --module CONFIG_SND_USB_AUDIO
-              MAKE_GCC="ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- HOSTCC=gcc HOSTCFLAGS=-fcommon KCFLAGS=-Wno-error"
+              MAKE_GCC="ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- HOSTCC=gcc HOSTCFLAGS=-fcommon KCFLAGS=-w"
               make $MAKE_GCC olddefconfig
               make $MAKE_GCC modules_prepare
               echo "TOOLCHAIN_SELECTED=gcc"
@@ -128,8 +109,10 @@ jobs:
               return {"sz": sz, "off_init": off_init, "off_exit": off_exit}
 
           v = read_probe()
-          print("Initial struct module layout:", {k: hex(x) for k, x in v.items()})
-          if v["off_init"] == 0x150 and v["sz"] == 768 and v["off_exit"] == 0x2e8:
+          print("Samsung struct module layout:", {k: hex(x) for k, x in v.items()})
+          if v["sz"] == 768 and v["off_init"] == 0x158 and v["off_exit"] == 0x2e8:
+              print("struct module layout natively matches SCR01!")
+          elif v["off_init"] == 0x150 and v["sz"] == 768 and v["off_exit"] == 0x2e8:
               mh = Path("include/linux/module.h")
               txt = mh.read_text()
               target = "int (*init)(void);"
@@ -143,9 +126,7 @@ jobs:
               )
               v2 = read_probe()
               print("Patched struct module layout:", {k: hex(x) for k, x in v2.items()})
-              assert v2["sz"] == 768 and v2["off_init"] == 0x158 and v2["off_exit"] == 0x2e8, f"Unexpected layout: {v2}"
-          elif v["sz"] == 768 and v["off_init"] == 0x158 and v["off_exit"] == 0x2e8:
-              print("struct module layout already matches SCR01!")
+              assert v2["sz"] == 768 and v2["off_init"] == 0x158 and v2["off_exit"] == 0x2e8
           else:
               raise SystemExit(f"Unsupported struct module layout: {v}")
           PY
@@ -156,6 +137,8 @@ jobs:
         run: |
           cd /tmp/kbuild/src
           export PATH="$HOME/clang-r383902/bin:$PATH"
+          export ANDROID_MAJOR_VERSION=r
+          export CONFIG_SECTION_MISMATCH_WARN_ONLY=y
           MAKE_ARGS=$(cat /tmp/kbuild/make_args.txt)
           cp "$GITHUB_WORKSPACE/Module.symvers" /tmp/kbuild/device.Module.symvers
           make $MAKE_ARGS -j"$(nproc)" KBUILD_EXTRA_SYMBOLS="/tmp/kbuild/device.Module.symvers" M=sound/core modules 2>&1 | tee /tmp/kbuild/out/build.log
@@ -174,12 +157,14 @@ jobs:
             /tmp/kbuild/out/snd-usbmidi-lib.ko \
             /tmp/kbuild/out/snd-usb-audio.ko 2>&1 | tee /tmp/kbuild/out/verify.log
 
-      - name: Check compiled vs SCR01 struct ABI via genksyms CRCs
+      - name: Check Samsung source vs SCR01 struct ABI via genksyms CRCs
         id: abi
         continue-on-error: true
         run: |
           cd /tmp/kbuild/src
           export PATH="$HOME/clang-r383902/bin:$PATH"
+          export ANDROID_MAJOR_VERSION=r
+          export CONFIG_SECTION_MISMATCH_WARN_ONLY=y
           MAKE_ARGS=$(cat /tmp/kbuild/make_args.txt)
           make $MAKE_ARGS -j"$(nproc)" sound/core/ drivers/usb/core/ drivers/media/media-device.o drivers/media/media-entity.o drivers/base/core.o 2>&1 | tee /tmp/kbuild/out/abi_build.log || true
           python3 - <<'PY'
@@ -189,13 +174,14 @@ jobs:
                       [str(p) for p in Path("drivers/usb/core").glob("*.o")] + \
                       [str(p) for p in Path("drivers/media").glob("*.o")] + \
                       [str(p) for p in Path("drivers/base").glob("*.o")]
-          res = subprocess.run(["aarch64-linux-gnu-nm"] + obj_files, capture_output=True, text=True)
           lines = []
-          for line in res.stdout.splitlines():
-              m = re.match(r"^\s*([0-9a-fA-F]+)\s+A\s+__crc_(\S+)$", line)
-              if m:
-                  crc = int(m.group(1), 16) & 0xffffffff
-                  lines.append(f"0x{crc:08x}\t{m.group(2)}\tvmlinux\tEXPORT_SYMBOL\n")
+          if obj_files:
+              res = subprocess.run(["aarch64-linux-gnu-nm"] + obj_files, capture_output=True, text=True)
+              for line in res.stdout.splitlines():
+                  m = re.match(r"^\s*([0-9a-fA-F]+)\s+A\s+__crc_(\S+)$", line)
+                  if m:
+                      crc = int(m.group(1), 16) & 0xffffffff
+                      lines.append(f"0x{crc:08x}\t{m.group(2)}\tvmlinux\tEXPORT_SYMBOL\n")
           Path("/tmp/kbuild/compiled.Module.symvers").write_text("".join(lines))
           print("Extracted compiled genksyms CRCs:", len(lines))
           PY
@@ -213,7 +199,7 @@ jobs:
           {
             echo "## Toolchain & Prepare Log (tail)"
             echo '```'
-            tail -n 40 /tmp/kbuild/out/prepare.log 2>/dev/null || echo "no prepare.log"
+            tail -n 30 /tmp/kbuild/out/prepare.log 2>/dev/null || echo "no prepare.log"
             echo '```'
             echo "## Verify Log"
             echo '```'
