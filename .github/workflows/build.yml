@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       kernel_source_url:
-        description: "Optional custom kernel tarball URL (e.g. Samsung OSRC SM-H412J Kernel.tar.gz). Leave empty for upstream 4.14.186."
+        description: "Samsung OSRC SM-H412J Kernel.tar.gz or Opensource .zip URL (leave empty for upstream 4.14.186)"
         required: false
         default: ""
 
@@ -20,7 +20,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bc bison curl flex gcc-aarch64-linux-gnu libelf-dev libssl-dev make python3 xz-utils zstd cpio
+          sudo apt-get install -y -qq bc bison curl flex gcc-aarch64-linux-gnu libelf-dev libssl-dev make python3 unzip xz-utils zstd cpio
 
       - name: Cache Android Clang r383902
         id: cache-clang
@@ -39,16 +39,31 @@ jobs:
 
       - name: Fetch and prepare kernel source
         run: |
-          mkdir -p /tmp/kbuild/src /tmp/kbuild/out
+          mkdir -p /tmp/kbuild/raw /tmp/kbuild/out
           CUSTOM_URL="${{ github.event.inputs.kernel_source_url }}"
           if [ -n "$CUSTOM_URL" ]; then
             echo "Downloading custom kernel source from $CUSTOM_URL"
-            curl -fsSL "$CUSTOM_URL" -o /tmp/ksrc.tar.gz
-            tar -C /tmp/kbuild/src --strip-components=1 -xf /tmp/ksrc.tar.gz
+            curl -fSL --retry 3 "$CUSTOM_URL" -o /tmp/ksrc_dl
+            if file /tmp/ksrc_dl | grep -qi zip; then
+              unzip -q /tmp/ksrc_dl -d /tmp/kbuild/zip_ext
+              KTAR=$(find /tmp/kbuild/zip_ext -iname "*kernel*.tar*" | head -n 1)
+              if [ -n "$KTAR" ]; then
+                tar -C /tmp/kbuild/raw -xf "$KTAR"
+              else
+                mv /tmp/kbuild/zip_ext/* /tmp/kbuild/raw/
+              fi
+            else
+              tar -C /tmp/kbuild/raw -xf /tmp/ksrc_dl
+            fi
+            KROOT=$(find /tmp/kbuild/raw -maxdepth 4 -path "*/sound/usb/Kconfig" -printf "%h\n" | head -n 1 | xargs -r dirname | xargs -r dirname)
+            [ -n "$KROOT" ] && [ -f "$KROOT/Makefile" ]
+            echo "Detected Samsung kernel root: $KROOT"
+            mv "$KROOT" /tmp/kbuild/src
           else
             echo "Downloading upstream linux-4.14.186.tar.xz"
             curl -fsSL --retry 3 "https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.14.186.tar.xz" -o /tmp/linux-4.14.186.tar.xz
             echo "445b426181005b157a0cd33d663ed61a73c32c669772e066bb30291c6775a260  /tmp/linux-4.14.186.tar.xz" | sha256sum -c -
+            mkdir -p /tmp/kbuild/src
             tar -C /tmp/kbuild/src --strip-components=1 -xf /tmp/linux-4.14.186.tar.xz
           fi
 
@@ -69,7 +84,7 @@ jobs:
               echo "TOOLCHAIN_SELECTED=clang"
               echo "$MAKE_CLANG" > /tmp/kbuild/make_args.txt
             else
-              echo "=== Clang prepare failed on 4.14.186, falling back to aarch64-linux-gnu-gcc ==="
+              echo "=== Clang prepare failed, falling back to aarch64-linux-gnu-gcc ==="
               make distclean || true
               cp "$GITHUB_WORKSPACE/device.config" .config
               printf "%s\n" "-24165939" > localversion-scr01
@@ -146,6 +161,7 @@ jobs:
           make $MAKE_ARGS -j"$(nproc)" KBUILD_EXTRA_SYMBOLS="/tmp/kbuild/device.Module.symvers" M=sound/core modules 2>&1 | tee /tmp/kbuild/out/build.log
           cat /tmp/kbuild/device.Module.symvers sound/core/Module.symvers > /tmp/kbuild/combined.Module.symvers
           make $MAKE_ARGS -j"$(nproc)" KBUILD_EXTRA_SYMBOLS="/tmp/kbuild/combined.Module.symvers" M=sound/usb modules 2>&1 | tee -a /tmp/kbuild/out/build.log
+          cat sound/core/Module.symvers sound/usb/Module.symvers > /tmp/kbuild/intermod.Module.symvers
           cp sound/core/snd-hwdep.ko sound/usb/snd-usbmidi-lib.ko sound/usb/snd-usb-audio.ko /tmp/kbuild/out/
           ls -lh /tmp/kbuild/out/
 
@@ -153,12 +169,12 @@ jobs:
         run: |
           python3 "$GITHUB_WORKSPACE/scripts/patch_module.py" \
             "$GITHUB_WORKSPACE/Module.symvers" \
-            /tmp/kbuild/src/sound/core/Module.symvers \
+            /tmp/kbuild/intermod.Module.symvers \
             /tmp/kbuild/out/snd-hwdep.ko \
             /tmp/kbuild/out/snd-usbmidi-lib.ko \
             /tmp/kbuild/out/snd-usb-audio.ko 2>&1 | tee /tmp/kbuild/out/verify.log
 
-      - name: Check upstream vs SCR01 struct ABI via genksyms CRCs
+      - name: Check compiled vs SCR01 struct ABI via genksyms CRCs
         id: abi
         continue-on-error: true
         run: |
@@ -186,6 +202,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/scripts/verify_abi.py" \
             "$GITHUB_WORKSPACE/Module.symvers" \
             /tmp/kbuild/compiled.Module.symvers \
+            /tmp/kbuild/intermod.Module.symvers \
             /tmp/kbuild/out/snd-hwdep.ko \
             /tmp/kbuild/out/snd-usbmidi-lib.ko \
             /tmp/kbuild/out/snd-usb-audio.ko | tee /tmp/kbuild/out/abi_report.txt
@@ -196,7 +213,7 @@ jobs:
           {
             echo "## Toolchain & Prepare Log (tail)"
             echo '```'
-            tail -n 50 /tmp/kbuild/out/prepare.log 2>/dev/null || echo "no prepare.log"
+            tail -n 40 /tmp/kbuild/out/prepare.log 2>/dev/null || echo "no prepare.log"
             echo '```'
             echo "## Verify Log"
             echo '```'

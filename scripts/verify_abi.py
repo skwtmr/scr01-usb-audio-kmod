@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Compare kernel genksyms CRCs from upstream build against SCR01 device Module.symvers."""
+"""Compare kernel genksyms CRCs from compiled kernel against SCR01 device Module.symvers."""
 
+import struct
 import sys
 from pathlib import Path
 
 
 def parse_symvers(path: Path) -> dict[str, int]:
     out: dict[str, int] = {}
+    if not path.exists():
+        return out
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         parts = line.strip().split("\t")
         if len(parts) >= 2:
@@ -15,7 +18,6 @@ def parse_symvers(path: Path) -> dict[str, int]:
 
 
 def parse_ko_versions(ko_path: Path) -> list[str]:
-    import struct
     data = ko_path.read_bytes()
     e_shoff = struct.unpack_from("<Q", data, 40)[0]
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
@@ -37,20 +39,24 @@ def parse_ko_versions(ko_path: Path) -> list[str]:
 
 
 def main() -> int:
-    if len(sys.argv) < 4:
-        print("usage: verify_abi.py <device.Module.symvers> <compiled.Module.symvers> <ko1> [ko2...]")
+    if len(sys.argv) < 5:
+        print("usage: verify_abi.py <device.Module.symvers> <compiled.Module.symvers> <intermod.Module.symvers> <ko1> [ko2...]")
         return 2
     dev = parse_symvers(Path(sys.argv[1]))
     comp = parse_symvers(Path(sys.argv[2]))
+    intermod = parse_symvers(Path(sys.argv[3]))
 
-    imported = sorted({s for ko in sys.argv[3:] for s in parse_ko_versions(Path(ko))})
+    imported = sorted({s for ko in sys.argv[4:] for s in parse_ko_versions(Path(ko))})
     matched = []
     mismatched = []
     missing_comp = []
     missing_dev = []
+    intermod_syms = []
 
     for sym in imported:
-        if sym not in dev:
+        if sym in intermod:
+            intermod_syms.append(sym)
+        elif sym not in dev:
             missing_dev.append(sym)
         elif sym not in comp:
             missing_comp.append(sym)
@@ -62,7 +68,8 @@ def main() -> int:
     print(f"Imported symbols across modules: {len(imported)}")
     print(f"  ABI CRC MATCHED:        {len(matched)}")
     print(f"  ABI CRC MISMATCHED:     {len(mismatched)}")
-    print(f"  Not in compiled core:   {len(missing_comp)} (expected for inter-module / arch symbols)")
+    print(f"  Inter-module symbols:   {len(intermod_syms)}")
+    print(f"  Not in compiled subset: {len(missing_comp)}")
     print(f"  Missing in device:      {len(missing_dev)}")
     if mismatched:
         print("\nMismatched symbols (device CRC vs compiled CRC):")
@@ -73,7 +80,6 @@ def main() -> int:
         for sym in missing_dev:
             print(f"  {sym}")
 
-    # Return non-zero if there are critical struct mismatches so CI summary highlights it clearly
     return 1 if (mismatched or missing_dev) else 0
 
 
