@@ -52,16 +52,14 @@ jobs:
           ./scripts/config --module CONFIG_SND_HWDEP
           ./scripts/config --module CONFIG_SND_USB_AUDIO
           export PATH="$HOME/clang-r383902/bin:$PATH"
-          MAKE_ARGS="ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc"
-          make $MAKE_ARGS olddefconfig
+          make ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc HOSTCFLAGS="-fcommon" olddefconfig
           grep -E "CONFIG_SND_HWDEP|CONFIG_SND_USB_AUDIO|CONFIG_MODVERSIONS|CONFIG_LOCALVERSION" .config
 
       - name: Align struct module layout with SCR01 (0x158 init, 0x2e8 exit, 768 bytes)
         run: |
           cd /tmp/kbuild/src
           export PATH="$HOME/clang-r383902/bin:$PATH"
-          MAKE_ARGS="ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc"
-          make $MAKE_ARGS modules_prepare 2>&1 | tee /tmp/kbuild/out/prepare.log
+          make ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc HOSTCFLAGS="-fcommon" modules_prepare 2>&1 | tee /tmp/kbuild/out/prepare.log
           mkdir -p /tmp/probe_mod
           printf "obj-m := probe.o\n" > /tmp/probe_mod/Makefile
           cat <<'EOF' > /tmp/probe_mod/probe.c
@@ -78,9 +76,9 @@ jobs:
               offsetof(struct module, exit),
           };
           EOF
-          make $MAKE_ARGS KCFLAGS="-Wno-error" M=/tmp/probe_mod probe.o 2>&1 | tee -a /tmp/kbuild/out/prepare.log
+          make ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc HOSTCFLAGS="-fcommon" KCFLAGS="-Wno-error" KBUILD_EXTRA_SYMBOLS="$GITHUB_WORKSPACE/Module.symvers" M=/tmp/probe_mod modules 2>&1 | tee -a /tmp/kbuild/out/prepare.log
           python3 - <<'PY'
-          import struct, subprocess
+          import os, struct, subprocess
           from pathlib import Path
 
           def read_probe():
@@ -100,10 +98,13 @@ jobs:
               assert txt.count(target) == 1
               txt = txt.replace(target, "unsigned long __scr01_pad;\n\t" + target, 1)
               mh.write_text(txt)
-              subprocess.run(
-                  "make ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc KCFLAGS=-Wno-error M=/tmp/probe_mod probe.o",
-                  shell=True, check=True
-              )
+              subprocess.run([
+                  "make", "ARCH=arm64", "CC=clang", "LD=ld.lld",
+                  "CROSS_COMPILE=aarch64-linux-gnu-", "CLANG_TRIPLE=aarch64-linux-gnu-",
+                  "HOSTCC=gcc", "HOSTCFLAGS=-fcommon", "KCFLAGS=-Wno-error",
+                  f"KBUILD_EXTRA_SYMBOLS={os.environ['GITHUB_WORKSPACE']}/Module.symvers",
+                  "M=/tmp/probe_mod", "modules"
+              ], check=True)
               v2 = read_probe()
               print("Patched struct module layout:", {k: hex(x) for k, x in v2.items()})
               assert v2["sz"] == 768 and v2["off_init"] == 0x158 and v2["off_exit"] == 0x2e8, f"Unexpected layout: {v2}"
@@ -112,17 +113,16 @@ jobs:
           else:
               raise SystemExit(f"Unsupported struct module layout: {v}")
           PY
-          make $MAKE_ARGS modules_prepare
+          make ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc HOSTCFLAGS="-fcommon" modules_prepare
 
       - name: Build USB Audio modules (snd-hwdep, snd-usbmidi-lib, snd-usb-audio)
         run: |
           cd /tmp/kbuild/src
           export PATH="$HOME/clang-r383902/bin:$PATH"
-          MAKE_ARGS="ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc"
           cp "$GITHUB_WORKSPACE/Module.symvers" /tmp/kbuild/device.Module.symvers
-          make $MAKE_ARGS KCFLAGS="-Wno-error" -j"$(nproc)" KBUILD_EXTRA_SYMBOLS="/tmp/kbuild/device.Module.symvers" M=sound/core modules
+          make ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc HOSTCFLAGS="-fcommon" KCFLAGS="-Wno-error" -j"$(nproc)" KBUILD_EXTRA_SYMBOLS="/tmp/kbuild/device.Module.symvers" M=sound/core modules
           cat /tmp/kbuild/device.Module.symvers sound/core/Module.symvers > /tmp/kbuild/combined.Module.symvers
-          make $MAKE_ARGS KCFLAGS="-Wno-error" -j"$(nproc)" KBUILD_EXTRA_SYMBOLS="/tmp/kbuild/combined.Module.symvers" M=sound/usb modules
+          make ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc HOSTCFLAGS="-fcommon" KCFLAGS="-Wno-error" -j"$(nproc)" KBUILD_EXTRA_SYMBOLS="/tmp/kbuild/combined.Module.symvers" M=sound/usb modules
           cp sound/core/snd-hwdep.ko sound/usb/snd-usbmidi-lib.ko sound/usb/snd-usb-audio.ko /tmp/kbuild/out/
           ls -lh /tmp/kbuild/out/
 
@@ -141,8 +141,7 @@ jobs:
         run: |
           cd /tmp/kbuild/src
           export PATH="$HOME/clang-r383902/bin:$PATH"
-          MAKE_ARGS="ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc"
-          make $MAKE_ARGS KCFLAGS="-Wno-error" -j"$(nproc)" sound/core/ drivers/usb/core/ drivers/media/media-device.o drivers/media/media-entity.o drivers/base/core.o || true
+          make ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc HOSTCFLAGS="-fcommon" KCFLAGS="-Wno-error" -j"$(nproc)" sound/core/ drivers/usb/core/ drivers/media/media-device.o drivers/media/media-entity.o drivers/base/core.o || true
           python3 - <<'PY'
           import subprocess, re
           from pathlib import Path
