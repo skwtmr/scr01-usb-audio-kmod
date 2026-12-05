@@ -31,7 +31,7 @@ jobs:
 
       - name: Fetch and prepare kernel source
         run: |
-          mkdir -p /tmp/kbuild/src
+          mkdir -p /tmp/kbuild/src /tmp/kbuild/out
           CUSTOM_URL="${{ github.event.inputs.kernel_source_url }}"
           if [ -n "$CUSTOM_URL" ]; then
             echo "Downloading custom kernel source from $CUSTOM_URL"
@@ -61,36 +61,38 @@ jobs:
           cd /tmp/kbuild/src
           export PATH="$HOME/clang-r383902/bin:$PATH"
           MAKE_ARGS="ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc"
-          make $MAKE_ARGS modules_prepare
+          make $MAKE_ARGS modules_prepare 2>&1 | tee /tmp/kbuild/out/prepare.log
+          mkdir -p /tmp/probe_mod
+          printf "obj-m := probe.o\n" > /tmp/probe_mod/Makefile
+          cat <<'EOF' > /tmp/probe_mod/probe.c
+          #include <linux/module.h>
+          struct scr01_probe_s {
+              u64 magic;
+              u64 sz;
+              u64 off_init;
+              u64 off_exit;
+          } scr01_probe = {
+              0x5343523031505242ULL,
+              sizeof(struct module),
+              offsetof(struct module, init),
+              offsetof(struct module, exit),
+          };
+          EOF
+          make $MAKE_ARGS KCFLAGS="-Wno-error" M=/tmp/probe_mod probe.o 2>&1 | tee -a /tmp/kbuild/out/prepare.log
           python3 - <<'PY'
-          import subprocess, re
+          import struct, subprocess
           from pathlib import Path
 
-          def probe():
-              code = """
-          #include <linux/module.h>
-          #include <stddef.h>
-          int sz = sizeof(struct module);
-          int off_init = offsetof(struct module, init);
-          int off_exit = offsetof(struct module, exit);
-          """
-              p = Path("/tmp/probe_mod.c")
-              p.write_text(code)
-              subprocess.run([
-                  "clang", "--target=aarch64-linux-gnu", "-D__KERNEL__", "-O2", "-S",
-                  "-Iinclude", "-Iarch/arm64/include", "-Iarch/arm64/include/generated",
-                  "-Iinclude/generated/uapi", "-Iarch/arm64/include/uapi", "-Iinclude/uapi",
-                  "-include", "include/linux/kconfig.h", str(p), "-o", "/tmp/probe_mod.s"
-              ], check=True)
-              s = Path("/tmp/probe_mod.s").read_text()
-              vals = {}
-              for k in ("sz", "off_init", "off_exit"):
-                  m = re.search(rf"{k}:\s*\n\s*\.word\s+(\d+)", s)
-                  vals[k] = int(m.group(1)) if m else -1
-              return vals
+          def read_probe():
+              data = Path("/tmp/probe_mod/probe.o").read_bytes()
+              magic = struct.pack("<Q", 0x5343523031505242)
+              idx = data.find(magic)
+              assert idx != -1, "probe magic not found in probe.o"
+              sz, off_init, off_exit = struct.unpack_from("<QQQ", data, idx + 8)
+              return {"sz": sz, "off_init": off_init, "off_exit": off_exit}
 
-          v = probe()
-          print("Initial struct module layout:", v)
+          v = read_probe()
+          print("Initial struct module layout:", {k: hex(x) for k, x in v.items()})
           if v["off_init"] == 0x150 and v["sz"] == 760:
               mh = Path("include/linux/module.h")
               txt = mh.read_text()
@@ -98,8 +100,12 @@ jobs:
               assert txt.count(target) == 1
               txt = txt.replace(target, "unsigned long __scr01_pad;\n\t" + target, 1)
               mh.write_text(txt)
-              v2 = probe()
-              print("Patched struct module layout:", v2)
+              subprocess.run(
+                  "make ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- HOSTCC=gcc KCFLAGS=-Wno-error M=/tmp/probe_mod probe.o",
+                  shell=True, check=True
+              )
+              v2 = read_probe()
+              print("Patched struct module layout:", {k: hex(x) for k, x in v2.items()})
               assert v2["sz"] == 768 and v2["off_init"] == 0x158 and v2["off_exit"] == 0x2e8, f"Unexpected layout: {v2}"
           elif v["sz"] == 768 and v["off_init"] == 0x158 and v["off_exit"] == 0x2e8:
               print("struct module layout already matches SCR01!")
@@ -117,7 +123,6 @@ jobs:
           make $MAKE_ARGS KCFLAGS="-Wno-error" -j"$(nproc)" KBUILD_EXTRA_SYMBOLS="/tmp/kbuild/device.Module.symvers" M=sound/core modules
           cat /tmp/kbuild/device.Module.symvers sound/core/Module.symvers > /tmp/kbuild/combined.Module.symvers
           make $MAKE_ARGS KCFLAGS="-Wno-error" -j"$(nproc)" KBUILD_EXTRA_SYMBOLS="/tmp/kbuild/combined.Module.symvers" M=sound/usb modules
-          mkdir -p /tmp/kbuild/out
           cp sound/core/snd-hwdep.ko sound/usb/snd-usbmidi-lib.ko sound/usb/snd-usb-audio.ko /tmp/kbuild/out/
           ls -lh /tmp/kbuild/out/
 
@@ -162,12 +167,9 @@ jobs:
             /tmp/kbuild/out/snd-usbmidi-lib.ko \
             /tmp/kbuild/out/snd-usb-audio.ko | tee /tmp/kbuild/out/abi_report.txt
 
-      - name: Upload compiled modules and ABI report
+      - name: Upload compiled modules and logs
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: scr01-usb-audio-modules
-          path: |
-            /tmp/kbuild/out/snd-hwdep.ko
-            /tmp/kbuild/out/snd-usbmidi-lib.ko
-            /tmp/kbuild/out/snd-usb-audio.ko
-            /tmp/kbuild/out/abi_report.txt
+          path: /tmp/kbuild/out/
